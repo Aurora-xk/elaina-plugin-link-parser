@@ -4,6 +4,11 @@ reply_on_error: true  # 解析或发送失败时是否回复错误提示
 max_images: 9  # 单条图文最多发送的图片数量
 max_video_mb: 80  # 视频下载大小上限（MB）
 max_image_mb: 20  # 单张图片下载大小上限（MB）
+merge_images: true  # 多张图片是否合并为一张长图发送
+merge_min_images: 2  # 图片数量达到多少张时合并长图
+merge_width: 1080  # 长图最大宽度（像素）
+merge_max_height: 12000  # 长图最大高度（像素），超出会等比缩小
+merge_max_mb: 9  # 长图文件大小上限（MB），超出会压缩
 timeout: 20  # 网络请求超时时间（秒）
 proxy: ''  # HTTP 代理，例如 http://127.0.0.1:7890；留空不使用
 user_agent: ''  # PC 端请求 User-Agent；留空使用内置 Chrome UA

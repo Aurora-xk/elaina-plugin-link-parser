@@ -1,5 +1,6 @@
 """消息处理器：识别分享链接并发送媒体"""
 
+import asyncio
 import re
 
 import core.plugin.context as plugin_context
@@ -9,6 +10,7 @@ from core.plugin.decorators import handler
 from .config import load_config
 
 ctx = plugin_context.ctx
+from .image_merge import merge_images
 from .parsers import bilibili
 from .parsers.router import extract_supported_url, parse_url
 from .parsers.common import MediaDownloadError, ParseError, download_media, make_client
@@ -93,6 +95,23 @@ def _build_caption(result, cfg, suffix=''):
     return caption[:200]
 
 
+async def _send_payload(event, item, data, content):
+    if item.kind == 'video':
+        return await event.reply_video(data, content)
+    if item.kind == 'audio':
+        file_name = item.name or 'music.m4a'
+        if '.' not in file_name:
+            file_name += '.m4a'
+        try:
+            response = await event.reply_voice(data, content)
+        except Exception:
+            response = None
+        if response is None:
+            response = await event.reply_file(data, content, file_name=file_name)
+        return response
+    return await event.reply_image(data, content)
+
+
 async def _send_media(event, result, cfg, client):
     max_images = max(1, _as_int(cfg.get('max_images'), 9))
     max_video_bytes = int(max(1.0, _as_float(cfg.get('max_video_mb'), 80)) * 1024 * 1024)
@@ -104,12 +123,57 @@ async def _send_media(event, result, cfg, client):
         suffix = f'（共 {total_images} 张，仅发送前 {max_images} 张）'
     caption = _build_caption(result, cfg, suffix)
 
+    image_items = [item for item in result.items if item.kind == 'image'][:max_images]
+    other_items = [item for item in result.items if item.kind != 'image']
+
     sent = 0
-    sent_images = 0
     errors = []
-    for item in result.items:
-        if item.kind == 'image' and sent_images >= max_images:
-            continue
+
+    image_payloads = []
+    for item in image_items:
+        try:
+            image_payloads.append(await download_media(client, item, max_image_bytes, cfg))
+        except MediaDownloadError as exc:
+            errors.append(str(exc))
+
+    merged = None
+    merge_min = max(2, _as_int(cfg.get('merge_min_images'), 2))
+    if cfg.get('merge_images', True) and len(image_payloads) >= merge_min:
+        merge_bytes = int(max(1.0, _as_float(cfg.get('merge_max_mb'), 9)) * 1024 * 1024)
+        merged = await asyncio.to_thread(
+            merge_images,
+            image_payloads,
+            width=_as_int(cfg.get('merge_width'), 1080),
+            max_height=_as_int(cfg.get('merge_max_height'), 12000),
+            max_bytes=merge_bytes,
+        )
+
+    if merged:
+        try:
+            response = await event.reply_image(merged, caption)
+        except Exception as exc:
+            errors.append(str(exc))
+            response = None
+        if response is not None:
+            sent += 1
+        else:
+            errors.append(str(getattr(event, 'error', None) or '长图发送失败'))
+            merged = None
+
+    if not merged:
+        for data in image_payloads:
+            content = caption if sent == 0 else ''
+            try:
+                response = await event.reply_image(data, content)
+            except Exception as exc:
+                errors.append(str(exc))
+                continue
+            if response is not None:
+                sent += 1
+            else:
+                errors.append(str(getattr(event, 'error', None) or '平台发送失败'))
+
+    for item in other_items:
         max_bytes = max_video_bytes if item.kind in ('video', 'audio') else max_image_bytes
         try:
             data = await download_media(client, item, max_bytes, cfg)
@@ -118,30 +182,14 @@ async def _send_media(event, result, cfg, client):
             continue
         content = caption if sent == 0 else ''
         try:
-            if item.kind == 'video':
-                response = await event.reply_video(data, content)
-            elif item.kind == 'audio':
-                file_name = item.name or 'music.m4a'
-                if '.' not in file_name:
-                    file_name += '.m4a'
-                try:
-                    response = await event.reply_voice(data, content)
-                except Exception:
-                    response = None
-                if response is None:
-                    response = await event.reply_file(data, content, file_name=file_name)
-            else:
-                response = await event.reply_image(data, content)
+            response = await _send_payload(event, item, data, content)
         except Exception as exc:
             errors.append(str(exc))
             continue
         if response is not None:
             sent += 1
-            if item.kind == 'image':
-                sent_images += 1
         else:
-            error = getattr(event, 'error', None)
-            errors.append(str(error or '平台发送失败'))
+            errors.append(str(getattr(event, 'error', None) or '平台发送失败'))
 
     if sent == 0:
         raise MediaDownloadError(errors[-1] if errors else '媒体发送失败')
