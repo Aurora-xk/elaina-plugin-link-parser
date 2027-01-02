@@ -2,6 +2,7 @@
 
 import json
 import re
+import time
 from urllib.parse import parse_qs, urlparse
 
 from .common import (
@@ -16,9 +17,64 @@ from .common import (
 
 _PLATFORM = '抖音'
 _SHORT_HOSTS = ('v.douyin.com', 'jx.douyin.com')
-_SHARE_URL = 'https://www.iesdouyin.com/share/{kind}/{aweme_id}/'
+_SHARE_URLS = (
+    'https://www.iesdouyin.com/share/{kind}/{aweme_id}/',
+    'https://m.douyin.com/share/{kind}/{aweme_id}/',
+)
 _SLIDES_API = 'https://www.iesdouyin.com/web/api/v2/aweme/slidesinfo/'
 _DETAIL_API = 'https://www.douyin.com/aweme/v1/web/aweme/detail/'
+_TTWID_API = 'https://ttwid.bytedance.com/ttwid/union/register/'
+_ttwid_cookie = ''
+_ttwid_at = 0.0
+
+
+async def _resolve_cookie(client, cfg):
+    configured = str(cfg.get('douyin_cookie') or '').strip()
+    if configured:
+        return configured
+    global _ttwid_cookie, _ttwid_at
+    now = time.time()
+    if _ttwid_cookie and now - _ttwid_at < 6 * 3600:
+        return _ttwid_cookie
+    try:
+        headers = request_headers(cfg, mobile=True, referer='https://www.iesdouyin.com/')
+        headers['Content-Type'] = 'application/json'
+        payload = {
+            'region': 'cn',
+            'aid': 1768,
+            'needFid': False,
+            'service': 'www.iesdouyin.com',
+            'union': True,
+            'fid': '',
+        }
+        response = await client.post(_TTWID_API, json=payload, headers=headers)
+        if response.status_code >= 400:
+            return ''
+        cookies = {}
+        for item in response.cookies.jar:
+            cookies[item.name] = item.value
+        try:
+            data = response.json()
+        except Exception:
+            data = {}
+        redirect_url = data.get('redirect_url') if isinstance(data, dict) else ''
+        if isinstance(redirect_url, str) and redirect_url:
+            try:
+                callback = await client.get(
+                    redirect_url,
+                    headers=request_headers(cfg, mobile=True, referer='https://www.iesdouyin.com/'),
+                )
+                for item in callback.cookies.jar:
+                    cookies.setdefault(item.name, item.value)
+            except Exception:
+                pass
+        if cookies.get('ttwid'):
+            _ttwid_cookie = '; '.join(f'{key}={value}' for key, value in cookies.items())
+            _ttwid_at = now
+            return _ttwid_cookie
+    except Exception:
+        pass
+    return ''
 
 
 def extract_aweme_id(url):
@@ -155,23 +211,31 @@ def _build_result(item, cfg, original_url):
 
 
 async def _parse_share_page(client, aweme_id, kind, cfg, original_url):
+    cookie = await _resolve_cookie(client, cfg)
     headers = request_headers(
         cfg,
         mobile=True,
         referer='https://www.iesdouyin.com/',
-        cookie=str(cfg.get('douyin_cookie') or ''),
+        cookie=cookie,
     )
-    url = _SHARE_URL.format(kind=kind, aweme_id=aweme_id)
-    html = await fetch_text(client, url, headers=headers)
-    return _build_result(_pick_router_item(_extract_router_data(html)), cfg, original_url)
+    errors = []
+    for template in _SHARE_URLS:
+        url = template.format(kind=kind, aweme_id=aweme_id)
+        try:
+            html = await fetch_text(client, url, headers=headers)
+            return _build_result(_pick_router_item(_extract_router_data(html)), cfg, original_url)
+        except Exception as exc:
+            errors.append(str(exc))
+    raise ParseError(errors[-1] if errors else '抖音分享页解析失败')
 
 
 async def _parse_slides_api(client, aweme_id, cfg, original_url):
+    cookie = await _resolve_cookie(client, cfg)
     headers = request_headers(
         cfg,
         android=True,
         referer='https://www.iesdouyin.com/',
-        cookie=str(cfg.get('douyin_cookie') or ''),
+        cookie=cookie,
     )
     response = await client.get(
         _SLIDES_API,
@@ -188,11 +252,12 @@ async def _parse_slides_api(client, aweme_id, cfg, original_url):
 
 
 async def _parse_detail_api(client, aweme_id, cfg, original_url):
+    cookie = await _resolve_cookie(client, cfg)
     headers = request_headers(
         cfg,
         mobile=True,
         referer='https://www.douyin.com/',
-        cookie=str(cfg.get('douyin_cookie') or ''),
+        cookie=cookie,
     )
     response = await client.get(
         _DETAIL_API,
@@ -213,12 +278,13 @@ async def parse(url, cfg, client):
     final_url = url
     final_response = None
     host = (urlparse(url).hostname or '').lower()
+    cookie = await _resolve_cookie(client, cfg)
     if host in _SHORT_HOSTS or not extract_aweme_id(url):
         headers = request_headers(
             cfg,
             mobile=True,
             referer='https://www.douyin.com/',
-            cookie=str(cfg.get('douyin_cookie') or ''),
+            cookie=cookie,
         )
         final_url, final_response = await resolve_redirects(client, url, headers=headers)
     aweme_id = extract_aweme_id(final_url) or extract_aweme_id(url)
@@ -239,7 +305,6 @@ async def parse(url, cfg, client):
             index == 0
             and final_response is not None
             and final_response.status_code == 200
-            and f'/share/{candidate_kind}/' in final_url
             and '_ROUTER_DATA' in final_response.text
         ):
             html = final_response.text
@@ -258,5 +323,5 @@ async def parse(url, cfg, client):
         except Exception as exc:
             errors.append(str(exc))
 
-    detail = errors[-1] if errors else '未知错误'
+    detail = '；'.join(dict.fromkeys(errors[-3:])) if errors else '未知错误'
     raise ParseError(f'抖音解析失败：{detail}')
