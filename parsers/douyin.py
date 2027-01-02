@@ -124,6 +124,14 @@ def _pick_router_item(data):
             items = info.get('item_list') or []
             if items and isinstance(items[0], dict):
                 return items[0]
+            filter_list = info.get('filter_list') or []
+            if isinstance(filter_list, list):
+                for entry in filter_list:
+                    if not isinstance(entry, dict):
+                        continue
+                    notice = str(entry.get('notice') or entry.get('detail_msg') or '').strip()
+                    if notice:
+                        raise ParseError(f'抖音作品不可访问：{notice}')
     errors = data.get('errors')
     if errors:
         raise ParseError('抖音作品不可访问或已删除')
@@ -171,12 +179,43 @@ def _build_video_urls(video):
     return urls
 
 
+def _build_audio_urls(item):
+    urls = []
+    music = item.get('music') if isinstance(item.get('music'), dict) else {}
+    play_url = music.get('play_url')
+    if isinstance(play_url, dict):
+        for url in play_url.get('url_list') or []:
+            if isinstance(url, str) and url:
+                urls.append(url)
+    elif isinstance(play_url, str) and play_url:
+        urls.append(play_url)
+
+    video = item.get('video') if isinstance(item.get('video'), dict) else {}
+    play_addr = video.get('play_addr') if isinstance(video.get('play_addr'), dict) else {}
+    uri = play_addr.get('uri')
+    if isinstance(uri, str) and uri.startswith(('http://', 'https://')):
+        urls.append(uri)
+    for url in play_addr.get('url_list') or []:
+        if isinstance(url, str) and url.startswith(('http://', 'https://')):
+            if 'aweme/v1/play' not in url:
+                urls.append(url)
+    cleaned = []
+    for url in urls:
+        if 'images_no_sound_volume_audio_file' in url:
+            continue
+        if url not in cleaned:
+            cleaned.append(url)
+    return cleaned
+
+
 def _build_result(item, cfg, original_url):
     author = item.get('author') if isinstance(item.get('author'), dict) else {}
     title = str(item.get('desc') or '').strip()
     author_name = str(author.get('nickname') or '').strip()
     avatar = _avatar_url(author)
     media_headers = request_headers(cfg, mobile=True, referer='https://www.iesdouyin.com/')
+    music = item.get('music') if isinstance(item.get('music'), dict) else {}
+    music_title = str(music.get('title') or '').strip()
 
     images = item.get('images')
     if not isinstance(images, list) or not images:
@@ -190,6 +229,11 @@ def _build_result(item, cfg, original_url):
             urls = pick_image_urls(raw_urls)
             if urls:
                 result_items.append(MediaItem('image', urls, dict(media_headers)))
+        audio_urls = _build_audio_urls(item)
+        if audio_urls:
+            result_items.append(
+                MediaItem('audio', audio_urls, dict(media_headers), name=music_title or '原声')
+            )
 
     if not result_items:
         video = item.get('video') if isinstance(item.get('video'), dict) else {}

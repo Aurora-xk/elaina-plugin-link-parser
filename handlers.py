@@ -110,7 +110,7 @@ async def _send_media(event, result, cfg, client):
     for item in result.items:
         if item.kind == 'image' and sent_images >= max_images:
             continue
-        max_bytes = max_video_bytes if item.kind == 'video' else max_image_bytes
+        max_bytes = max_video_bytes if item.kind in ('video', 'audio') else max_image_bytes
         try:
             data = await download_media(client, item, max_bytes, cfg)
         except MediaDownloadError as exc:
@@ -120,6 +120,16 @@ async def _send_media(event, result, cfg, client):
         try:
             if item.kind == 'video':
                 response = await event.reply_video(data, content)
+            elif item.kind == 'audio':
+                file_name = item.name or 'music.m4a'
+                if '.' not in file_name:
+                    file_name += '.m4a'
+                try:
+                    response = await event.reply_voice(data, content)
+                except Exception:
+                    response = None
+                if response is None:
+                    response = await event.reply_file(data, content, file_name=file_name)
             else:
                 response = await event.reply_image(data, content)
         except Exception as exc:

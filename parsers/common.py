@@ -36,9 +36,10 @@ class MediaDownloadError(Exception):
 
 @dataclass(slots=True)
 class MediaItem:
-    kind: str  # image / video
+    kind: str  # image / video / audio
     urls: list[str]
     headers: dict[str, str] = field(default_factory=dict)
+    name: str = ''
 
     def __post_init__(self):
         cleaned = []
